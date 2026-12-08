@@ -4,7 +4,7 @@ import { AFSEVM } from "@aigne/afs-evm";
 import { CloudflareDIDSpace } from "@aigne/afs-did-space/cloudflare";
 import { Store } from "../server/store.mjs";
 import { PracticeStore, unavailableRealState } from "../server/practice.mjs";
-import { Watcher } from "../server/payment.mjs";
+import { Watcher, WATCHER_POST_END_GRACE_MS } from "../server/payment.mjs";
 import { chainRpc } from "../server/evm.mjs";
 import { FomoProvider } from "../providers/fomo4good/provider.ts";
 import { workerConfig, practiceConfig } from "./config.mjs";
@@ -113,11 +113,17 @@ export class FomoCampaign {
 		// DO storage is only the runtime alarm; balances and cursors are in DID Space.
 		// Do not await tick() here: mainnet catch-up can exceed the request CPU budget
 		// and 503 the public API. Alarms and post-fetch waitUntil advance the cursor.
-		if (watcher && (await this.ctx.storage.getAlarm()) === null)
+		if (
+			(await this.shouldWatch()) &&
+			(await this.ctx.storage.getAlarm()) === null
+		)
 			await this.ctx.storage.setAlarm(Date.now() + 2000);
 		} catch (e) {
 			throw new Error(`${stage}: ${e.message || e}`);
 		}
+	}
+	async shouldWatch(now = Date.now()) {
+		return Boolean(this.watcher && (await this.watcher.shouldPoll(now)));
 	}
 	serialize(fn) {
 		const next = this.queue.then(fn);
@@ -125,24 +131,35 @@ export class FomoCampaign {
 		return next;
 	}
 	async fetch(request) {
+		let watching = false;
 		const response = await this.serialize(async () => {
 			try {
 				await this.init();
+				watching = await this.shouldWatch();
 				// ARC owns parsing, dispatch, options, body limits and error serialization.
 				const response = await this.handleAfs(request);
 				// Practice expiry must not depend on a browser staying open.
 				const { state } = await this.practice.read();
-                // Recover delayed local/runtime alarms without making provider reads mutate.
-                // Queue background settlement after this serialized request finishes.
-                const agents = state.practiceAgents;
-                const agentsDue = state.round && agents && agents.nextAt <= Date.now() && Date.now() - agents.lastHumanAt <= 1800000 && (agents.roundId !== state.round.id || (agents.plays < 4 && agents.spent < 8));
-                if (state.round && (state.round.endsAt <= Date.now() || agentsDue))
-                    this.ctx.waitUntil(this.alarm());
+				// Recover delayed local/runtime alarms without making provider reads mutate.
+				// Queue background settlement after this serialized request finishes.
+				const agents = state.practiceAgents;
+				const agentsDue =
+					state.round &&
+					agents &&
+					agents.nextAt <= Date.now() &&
+					Date.now() - agents.lastHumanAt <= 1800000 &&
+					(agents.roundId !== state.round.id ||
+						(agents.plays < 4 && agents.spent < 8));
+				if (state.round && (state.round.endsAt <= Date.now() || agentsDue))
+					this.ctx.waitUntil(this.alarm());
 				if (state.round) {
 					const agentAt = await this.practice.nextAgentAt();
-                    const next = Math.min(agentAt || Infinity, this.watcher
-						? Math.min(Date.now() + 2000, state.round.endsAt)
-						: state.round.endsAt);
+					const next = Math.min(
+						agentAt || Infinity,
+						watching
+							? Math.min(Date.now() + 2000, state.round.endsAt)
+							: state.round.endsAt,
+					);
 					const current = await this.ctx.storage.getAlarm();
 					if (current === null || next < current)
 						await this.ctx.storage.setAlarm(next);
@@ -163,7 +180,7 @@ export class FomoCampaign {
 				);
 			}
 		});
-		if (this.watcher)
+		if (watching)
 			this.ctx.waitUntil(
 				this.watcher.tick().catch((e) => {
 					this.watcher.lastError = e.message;
@@ -179,31 +196,43 @@ export class FomoCampaign {
 			await this.init();
 		} catch (e) {
 			console.error("Alarm init failed:", e.message);
-			await this.ctx.storage.setAlarm(Date.now() + 5000);
+			const endsAt = Date.parse(this.env.FOMO_ENDS_AT || "") || 0;
+			if (!endsAt || Date.now() < endsAt + WATCHER_POST_END_GRACE_MS)
+				await this.ctx.storage.setAlarm(Date.now() + 5000);
 			return;
 		}
-		if (this.watcher) await this.ctx.storage.setAlarm(Date.now() + 2000);
-		else {
-			const { state } = await this.practice.read();
-			if (state.round)
-				await this.ctx.storage.setAlarm(
-					Math.min(
-						state.round.endsAt,
-						(await this.practice.nextAgentAt()) || Infinity,
-					),
-				);
+		const watching = await this.shouldWatch();
+		if (watching) {
+			await this.ctx.storage.setAlarm(Date.now() + 2000);
+			this.ctx.waitUntil(
+				(async () => {
+					try {
+						await this.watcher?.tick();
+						await this.practice.agentTick();
+						await this.practice.state();
+					} catch (e) {
+						if (this.watcher) this.watcher.lastError = e.message;
+						console.error("Watcher paused:", e.message);
+					}
+				})(),
+			);
+			return;
 		}
-		this.ctx.waitUntil(
-			(async () => {
-				try {
-					await this.watcher?.tick();
-					await this.practice.agentTick();
-					await this.practice.state();
-				} catch (e) {
-					if (this.watcher) this.watcher.lastError = e.message;
-					console.error("Watcher paused:", e.message);
-				}
-			})(),
-		);
+		try {
+			await this.practice.agentTick();
+			await this.practice.state();
+			const { state } = await this.practice.read();
+			if (state.round) {
+				const next = Math.min(
+					state.round.endsAt,
+					(await this.practice.nextAgentAt()) || Infinity,
+				);
+				if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next);
+			} else {
+				await this.ctx.storage.deleteAlarm();
+			}
+		} catch (e) {
+			console.error("Practice alarm failed:", e.message);
+		}
 	}
 }

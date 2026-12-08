@@ -34,6 +34,12 @@ export function decodeLogs(logs, recipient, blocks) {
 			a.logIndex - b.logIndex,
 	);
 }
+export const WATCHER_POST_END_GRACE_MS = 60 * 60 * 1000;
+export function shouldPollCampaign(config, state, now = Date.now()) {
+	if (!config?.endsAt || now < config.endsAt) return true;
+	if ((state?.chainTime || 0) >= config.endsAt) return false;
+	return now < config.endsAt + WATCHER_POST_END_GRACE_MS;
+}
 export class Watcher {
 	constructor(config, store, rpc) {
 		this.config = config;
@@ -43,10 +49,20 @@ export class Watcher {
 		this.busy = false;
 		this.lastError = null;
 	}
-	async tick() {
-		if (this.busy) return;
+	async shouldPoll(now = Date.now()) {
+		if (!this.config.endsAt || now < this.config.endsAt) return true;
+		if (now >= this.config.endsAt + WATCHER_POST_END_GRACE_MS) return false;
+		const { state } = await this.store.ensure();
+		return shouldPollCampaign(this.config, state, now);
+	}
+	async tick(now = Date.now()) {
+		if (this.busy) return true;
 		this.busy = true;
 		try {
+			if (!(await this.shouldPoll(now))) {
+				this.lastError = null;
+				return false;
+			}
 			if (
 				Number(BigInt(await this.rpc("eth_chainId", []))) !==
 				this.config.chainId
@@ -72,7 +88,7 @@ export class Watcher {
 				await this.store.update((s) => {
 					s.chainTime = Number(BigInt(latest.timestamp)) * 1000;
 				});
-				return;
+				return true;
 			}
 			const end = Math.min(head, start + 1999);
 			const endBlock = end === head ? latest : await block(end);
@@ -99,16 +115,21 @@ export class Watcher {
 				Number(BigInt(endBlock.timestamp)) * 1000,
 			);
 			this.lastError = null;
+			return true;
 		} finally {
 			this.busy = false;
 		}
 	}
 	start() {
 		const run = () =>
-			this.tick().catch((e) => {
-				this.lastError = e.message;
-				console.error("Watcher paused:", e.message);
-			});
+			this.tick()
+				.then((active) => {
+					if (active === false) this.stop();
+				})
+				.catch((e) => {
+					this.lastError = e.message;
+					console.error("Watcher paused:", e.message);
+				});
 		run();
 		this.timer = setInterval(run, 2000);
 	}

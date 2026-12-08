@@ -326,6 +326,7 @@ export class Store {
 				block: s.cursor?.block || null,
 				chainTime: s.chainTime,
 				stale:
+					!ended &&
 					!this.config.preview &&
 					s.chainTime > 0 &&
 					now - s.chainTime > 30_000,

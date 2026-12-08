@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { arcHome } from "./runtime.mjs";
@@ -185,6 +186,63 @@ try {
 	console.log(
 		"Workers runtime: DID Space persistence, retry dedup, restart, real/practice isolation and private-ledger denial passed.",
 	);
+
+	// Ended mainnet campaign stops polling RPC and does not arm the 2s watcher alarm loop.
+	let endedRpcCalls = 0;
+	const endedRpcServer = http.createServer((_req, res) => {
+		endedRpcCalls++;
+		res.writeHead(500);
+		res.end("RPC should not be called after campaign end");
+	});
+	await new Promise((r) => endedRpcServer.listen(0, "127.0.0.1", r));
+	const endedRpcPort = endedRpcServer.address().port;
+	const endedMf = new Miniflare({
+		workers: [
+			{ ...host, serviceBindings: { FOMO_PROVIDER: "fomo-ended" } },
+			{
+				...worker,
+				name: "fomo-ended",
+				bindings: {
+					FOMO_MODE: "mainnet",
+					FOMO_ACCEPT_REAL: "1",
+					FOMO_ORIGIN: "https://fomo4good.com",
+					FOMO_OWNER_DID: "did:abt:fomo-worker-ended-test",
+					FOMO_INSTANCE_DID: "did:abt:fomo-campaign-ended-test",
+					FOMO_RECIPIENT: "0x985F6a6B60a0fFeaEC463EB7D912502e539F06eA",
+					FOMO_RPC_URL: `http://127.0.0.1:${endedRpcPort}`,
+					FOMO_CHAIN_ID: "5042",
+					FOMO_START_BLOCK: "21255986",
+					FOMO_STARTS_AT: "2026-09-16T00:00:00.000Z",
+					FOMO_ENDS_AT: "2026-10-16T00:00:00.000Z",
+				},
+			},
+		],
+	});
+	try {
+		await endedMf.ready;
+		await applyMigrations(
+			await endedMf.getD1Database("FOMO_INDEX", "fomo-ended"),
+			await collectMigrations({ owner: "did-space" }),
+		);
+		const readEnded = await endedMf.dispatchFetch("https://internal/afs/read", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ path: "/real" }),
+		});
+		assert.equal(readEnded.status, 200);
+		const endedReal = (await readEnded.json()).data.content;
+		assert.equal(endedReal.campaign.ended, true);
+		assert.equal(endedReal.campaign.accepting, false);
+		assert.equal(endedReal.watcher.stale, false);
+		assert.equal(endedReal.watcher.error, undefined);
+		// Wait past the 2s alarm interval to verify no background alarm fires RPC calls.
+		await new Promise((r) => setTimeout(r, 2500));
+		assert.equal(endedRpcCalls, 0);
+		console.log("Ended campaign worker: 0 RPC calls and no 2s alarm loop after FOMO_ENDS_AT.");
+	} finally {
+		await endedMf.dispose();
+		await new Promise((r) => endedRpcServer.close(r));
+	}
 } finally {
 	await mf.dispose();
 }

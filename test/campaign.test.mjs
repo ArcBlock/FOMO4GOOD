@@ -6,7 +6,13 @@ import { join } from "node:path";
 import { configuration } from "../server/config.mjs";
 import { openSpace } from "../server/space.mjs";
 import { Store, UNIT } from "../server/store.mjs";
-import { Watcher, decodeLogs, SYSTEM_EMITTER } from "../server/payment.mjs";
+import {
+	Watcher,
+	WATCHER_POST_END_GRACE_MS,
+	decodeLogs,
+	shouldPollCampaign,
+	SYSTEM_EMITTER,
+} from "../server/payment.mjs";
 import { Interface } from "ethers";
 async function fixture(t, extra = {}) {
 	const root = await mkdtemp(join(tmpdir(), "fomo-test-"));
@@ -238,4 +244,74 @@ test("watcher is not stale before the first chain timestamp", async (t) => {
 		Date.now(),
 	);
 	assert.equal(delayed.watcher.stale, true);
+});
+test("watcher stops polling after campaign end once caught up or past grace window, and ended state is not stale", async (t) => {
+	const startsAt = 1_000_000;
+	const endsAt = 2_000_000;
+	const { store, config } = await fixture(t, {
+		preview: false,
+		startBlock: 10,
+		startsAt,
+		endsAt,
+		recipient: "0x" + "2".repeat(40),
+	});
+	let rpcCalls = 0;
+	let blockTsSec = 1500; // 1_500_000 ms (< endsAt)
+	const rpc = async (method) => {
+		rpcCalls++;
+		if (method === "eth_chainId") return "0x4cef52";
+		if (method === "eth_getBlockByNumber")
+			return {
+				number: "0xa",
+				hash: "0xabc",
+				timestamp: "0x" + blockTsSec.toString(16),
+			};
+		if (method === "eth_getLogs") return [];
+	};
+	const watcher = new Watcher(config, store, rpc);
+
+	// 1. Active campaign before endsAt -> polls RPC.
+	assert.equal(await watcher.tick(startsAt + 1000), true);
+	assert.ok(rpcCalls > 0);
+
+	// 2. Just after endsAt (within grace window), chainTime still < endsAt -> keeps polling to settle final blocks.
+	rpcCalls = 0;
+	assert.equal(shouldPollCampaign(config, { chainTime: 1_500_000 }, endsAt + 10_000), true);
+	assert.equal(await watcher.tick(endsAt + 10_000), true);
+	assert.ok(rpcCalls > 0);
+
+	// 3. Chain catches up to >= endsAt -> next tick stops polling (0 RPC calls).
+	blockTsSec = 2001; // 2_001_000 ms (>= endsAt)
+	assert.equal(await watcher.tick(endsAt + 20_000), true);
+	rpcCalls = 0;
+	watcher.lastError = "stale error";
+	assert.equal(await watcher.tick(endsAt + 30_000), false);
+	assert.equal(rpcCalls, 0);
+	assert.equal(watcher.lastError, null);
+
+	// 4. Ended campaign state is never marked stale even long after endsAt.
+	const endedState = await store.state(endsAt + WATCHER_POST_END_GRACE_MS + 60_000);
+	assert.equal(endedState.campaign.ended, true);
+	assert.equal(endedState.watcher.stale, false);
+
+	// 5. Past post-end grace window with broken/uncaught-up RPC (chainTime === 0) -> stops polling with 0 RPC calls.
+	const { store: brokenStore, config: brokenConfig } = await fixture(t, {
+		preview: false,
+		startBlock: 10,
+		startsAt,
+		endsAt,
+		recipient: "0x" + "3".repeat(40),
+	});
+	let brokenCalls = 0;
+	const brokenWatcher = new Watcher(brokenConfig, brokenStore, async () => {
+		brokenCalls++;
+		throw new Error("EVM RPC rejected request (4444)");
+	});
+	brokenWatcher.lastError = "EVM RPC rejected request (4444)";
+	assert.equal(
+		await brokenWatcher.tick(endsAt + WATCHER_POST_END_GRACE_MS),
+		false,
+	);
+	assert.equal(brokenCalls, 0);
+	assert.equal(brokenWatcher.lastError, null);
 });
